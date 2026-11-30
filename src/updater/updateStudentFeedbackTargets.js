@@ -144,8 +144,10 @@ const updateStudentFeedbackTargets = async () => {
 const updateEnrolmentsOfCourse = async (courseRealisationId) => {
   const start = Date.now()
   try {
-    const { data: enrolments } = await fetchData(
+    const enrolments = await fetchData(
       `enrolments/${courseRealisationId}`,
+      undefined,
+      (data) => Array.isArray(data),
     )
     await enrolmentsHandler(enrolments)
     const end = Date.now()

@@ -34,9 +34,9 @@ app.get('/run', (_, res) => {
 app.post('/enrolments/:id', async (req, res) => {
   const { id } = req.params
 
-  await updateEnrolmentsOfCourse(id)
+  const ok = await updateEnrolmentsOfCourse(id)
 
-  return res.status(201).end()
+  return res.status(ok ? 201 : 500).end()
 })
 
 app.delete('/courses/:id', async (req, res) => {
