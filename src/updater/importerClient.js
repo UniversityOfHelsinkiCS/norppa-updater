@@ -22,7 +22,7 @@ const fetchData = async (url, params, validator = defaultValidator) => {
     const waitTime = data.waitTime ?? 1000
     logger.info(`[UPDATER] Importer told me to wait ${waitTime}ms before retrying`)
     await new Promise((resolve) => { setTimeout(resolve, waitTime) })
-    return fetchData(url, params)
+    return fetchData(url, params, validator)
   }
 
   if (!validator(data)) {
