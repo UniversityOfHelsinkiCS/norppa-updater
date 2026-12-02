@@ -1,4 +1,5 @@
 const dateFns = require('date-fns')
+const Sentry = require('@sentry/node')
 const { stringSimilarity } = require('string-similarity-js')
 const { parseFromTimeZone } = require('date-fns-timezone')
 const { Op } = require('sequelize')
@@ -26,7 +27,9 @@ const {
   createCourseRealisations,
   createInactiveCourseRealisations,
   deleteInactiveCourseRealisations,
+  upsertManuallyEnabledCourseRealisation,
 } = require('./createCourseRealisations')
+const { fetchData } = require('../importerClient')
 const { formatWithHours, getFeedbackCount, getPrimaryCourseUnitIdForCourseRealisation } = require('./utils')
 const { createStudyGroups } = require('./createStudyGroups')
 const { updateTeacherFeedbackTargets } = require('./updateTeacherFeedbackTargets')
@@ -459,28 +462,26 @@ const isInactiveRealisationType = course =>
     return true
   })
 
+// Old AY course units are not imported. Already existing ones remain in db.
+const isOldAyCourseUnit = ({ code }) => code.startsWith('AY') && !code.match('^AY[0-9]+$')
+
 const coursesHandler = async initialCourses => {
   // Filter out DELETED and DRAFT courses
   const courses = initialCourses.filter(c => !['DELETED', 'DRAFT'].includes(c.documentState))
 
-  // Filter out old AY courses. Already existing ones remain in db.
-  const courseUnits = courses
-    .flatMap(course => course.courseUnits)
-    .filter(({ code }) => !(code.startsWith('AY') && !code.match('^AY[0-9]+$')))
+  const courseUnits = courses.flatMap(course => course.courseUnits).filter(cu => !isOldAyCourseUnit(cu))
 
   await createCourseUnits(courseUnits)
 
   const includeCurs = await getIncludeCurs()
 
-  const norppaEnabledCourses = courses.filter(course => includeCurs.includes(course.id))
+  // Course unit check is needed, getCourseUnit crashes without course units
+  const isUpdatable = course =>
+    course.courseUnits.length && course.flowState !== 'CANCELLED' && course.flowState !== 'ARCHIVED'
 
-  const sisuFilteredCourses = courses.filter(
-    course =>
-      course.courseUnits.length &&
-      isValidRealisationType(course) &&
-      course.flowState !== 'CANCELLED' &&
-      course.flowState !== 'ARCHIVED'
-  )
+  const norppaEnabledCourses = courses.filter(course => isUpdatable(course) && includeCurs.includes(course.id))
+
+  const sisuFilteredCourses = courses.filter(course => isUpdatable(course) && isValidRealisationType(course))
 
   const filteredCourses = _.uniqBy(norppaEnabledCourses.concat(sisuFilteredCourses), 'id')
 
@@ -516,11 +517,165 @@ const coursesHandler = async initialCourses => {
 // default 1000, set to 10 for example when debugging
 const BATCH_SIZE = 1000
 
+/**
+ * Error with a message meant to be shown to the admin
+ */
+class ManualCourseError extends Error {
+  constructor(message, status = 400) {
+    super(message)
+    this.name = 'ManualCourseError'
+    this.status = status
+  }
+}
+
+// Importer endpoint returns only ACTIVE realisations, 404 for unknown, DELETED and DRAFT ones
+const fetchCourseRealisation = async id => {
+  try {
+    return await fetchData(
+      `course_unit_realisation_with_course_unit/${encodeURIComponent(id)}`,
+      undefined,
+      data => data?.id === id
+    )
+  } catch (error) {
+    if (error.response?.status === 404) {
+      throw new ManualCourseError(`Course realisation ${id} was not found in Sisu data (or it is deleted or a draft)`, 404)
+    }
+    throw error
+  }
+}
+
+/**
+ * Returns a reason why the course realisation cannot get a feedback target, or null if it can.
+ * Checks everything that would otherwise lead to a crash or a course realisation without a feedback target.
+ */
+const getManualCourseValidationError = async course => {
+  // Only realisation types that the updater doesn't handle otherwise can be added manually
+  if (isValidRealisationType(course)) return 'already gets a feedback target automatically'
+  if (isInactiveRealisationType(course)) {
+    return 'has an inactive realisation type, enable it from the inactive course realisations list instead'
+  }
+  if (course.flowState === 'CANCELLED') return 'is cancelled'
+  if (course.flowState === 'ARCHIVED') return 'is archived'
+  if (!course.activityPeriod?.startDate || !course.activityPeriod?.endDate) {
+    return 'does not have both start and end dates'
+  }
+  if (!course.courseUnits?.length) return 'is not linked to any course unit'
+
+  const courseUnit = getCourseUnit(course)
+  if (isOldAyCourseUnit(courseUnit)) {
+    const existingCourseUnit = await CourseUnit.findByPk(courseUnit.id, { attributes: ['id'] })
+    if (!existingCourseUnit) return `belongs to course unit ${courseUnit.code}, which is not imported to Norppa`
+  }
+
+  return null
+}
+
+/**
+ * Adds a single course realisation whose realisation type is neither valid nor inactive
+ * (e.g. an exam) and creates feedback target for it.
+ * The realisation is marked manually enabled, so that the nightly updater keeps it up to date.
+ * @returns {Promise<number>} id of the feedback target
+ */
+const addManuallyEnabledCourse = async id => {
+  const course = await fetchCourseRealisation(id)
+
+  const validationError = await getManualCourseValidationError(course)
+  if (validationError) throw new ManualCourseError(`Course realisation ${id} ${validationError}`)
+
+  // Exists if the realisation has been added before
+  const existingRecord = await InactiveCourseRealisation.findByPk(id, { attributes: ['id', 'manuallyEnabled'] })
+
+  let feedbackTarget
+  try {
+    await upsertManuallyEnabledCourseRealisation(course)
+    await coursesHandler([course])
+
+    feedbackTarget = await FeedbackTarget.unscoped().findOne({
+      where: { courseRealisationId: id, feedbackType: 'courseRealisation' },
+      attributes: ['id'],
+    })
+    if (!feedbackTarget) throw new Error(`Feedback target was not created for course realisation ${id}`)
+  } catch (error) {
+    // Restore the previous state, so that a failed course isn't left for the nightly updater to retry
+    // or listed in the inactive course realisations list. Nothing else creates records for these types.
+    if (!existingRecord) {
+      await InactiveCourseRealisation.destroy({ where: { id } })
+    } else if (!existingRecord.manuallyEnabled) {
+      await InactiveCourseRealisation.update({ manuallyEnabled: false }, { where: { id } })
+    }
+    throw error
+  }
+
+  logger.info(`[UPDATER] Manually added course realisation ${id}, feedback target ${feedbackTarget.id}`)
+
+  return feedbackTarget.id
+}
+
+// Manually enabled course realisations that ended longer ago than this are no longer updated one by one
+const MANUALLY_ENABLED_UPDATE_MONTHS_AFTER_END = 12
+
+/**
+ * Updates manually enabled course realisations that the bulk update did not include (not Norppa type)
+ * Realisations that ended more than MANUALLY_ENABLED_UPDATE_MONTHS_AFTER_END months ago are skipped.
+ * Errors are logged so that they don't stop the rest of the updater.
+ */
+const updateManuallyEnabledCourses = async handledIds => {
+  const records = await InactiveCourseRealisation.findAll({
+    where: {
+      manuallyEnabled: true,
+      endDate: { [Op.gt]: dateFns.subMonths(new Date(), MANUALLY_ENABLED_UPDATE_MONTHS_AFTER_END) },
+    },
+    attributes: ['id'],
+  })
+  const ids = records.map(({ id }) => id).filter(id => !handledIds.has(id))
+  logger.info(`[UPDATER] Updating ${ids.length} manually enabled course realisations`)
+
+  const courses = []
+  const missingIds = []
+  for (const id of ids) {
+    try {
+      const course = await fetchCourseRealisation(id)
+      // Keeps the stored name and dates in sync with Sisu
+      await upsertManuallyEnabledCourseRealisation(course)
+      courses.push(course)
+    } catch (error) {
+      if (error.status === 404) missingIds.push(id)
+      else logger.error(`[UPDATER] Failed to fetch manually enabled course realisation ${id}: ${error.message}`)
+    }
+  }
+
+  // Deleted or draft in Sisu. Bulk update would clean these up if it included them.
+  if (missingIds.length > 0) {
+    try {
+      await deleteCancelledCourses(missingIds)
+    } catch (error) {
+      logger.error(`[UPDATER] Failed to delete missing manually enabled course realisations: ${error.message}`)
+      Sentry.captureException(error)
+    }
+  }
+
+  for (const batch of _.chunk(courses, BATCH_SIZE)) {
+    try {
+      await coursesHandler(batch)
+    } catch (error) {
+      logger.error(`[UPDATER] Failed to update manually enabled course realisations: ${error.message}`)
+      Sentry.captureException(error)
+    }
+  }
+}
+
 const updateCoursesAndTeacherFeedbackTargets = async () => {
-  await mangleData('course_unit_realisations_with_course_units', BATCH_SIZE, coursesHandler)
+  const handledIds = new Set()
+  await mangleData('course_unit_realisations_with_course_units', BATCH_SIZE, async courses => {
+    await coursesHandler(courses)
+    courses.forEach(({ id }) => handledIds.add(id))
+  })
+  await updateManuallyEnabledCourses(handledIds)
 }
 
 module.exports = {
   updateCoursesAndTeacherFeedbackTargets,
   deleteCancelledCourses,
+  addManuallyEnabledCourse,
+  ManualCourseError,
 }

@@ -1,9 +1,13 @@
 const {
   deleteCancelledCourses,
-  updateCoursesAndTeacherFeedbackTargets
+  updateCoursesAndTeacherFeedbackTargets,
+  addManuallyEnabledCourse,
+  ManualCourseError,
 } = require('./updateCoursesAndTeacherFeedbackTargets')
 
 module.exports = {
   deleteCancelledCourses,
-  updateCoursesAndTeacherFeedbackTargets
+  updateCoursesAndTeacherFeedbackTargets,
+  addManuallyEnabledCourse,
+  ManualCourseError,
 }

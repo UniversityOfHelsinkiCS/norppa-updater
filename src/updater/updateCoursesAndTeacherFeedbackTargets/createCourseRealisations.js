@@ -69,23 +69,32 @@ const getTeachingLanguages = (customCodeUrns) => {
   return languages
 }
 
+const getInactiveCourseRealisationPayload = ({
+  id,
+  name,
+  activityPeriod,
+  organisations,
+  customCodeUrns,
+}) => ({
+  id,
+  name,
+  ...getCourseRealisationPeriod(activityPeriod),
+  educationalInstitutionUrn: getEducationalInstitutionUrn(organisations),
+  isMoocCourse: isMoocCourse(customCodeUrns),
+  teachingLanguages: getTeachingLanguages(customCodeUrns),
+})
+
 const createInactiveCourseRealisations = async (inactiveCourseRealisations) => {
-  for (const {
-    id,
-    name,
-    activityPeriod,
-    organisations,
-    customCodeUrns,
-  } of inactiveCourseRealisations) {
-    await InactiveCourseRealisation.upsert({
-      id,
-      name,
-      ...getCourseRealisationPeriod(activityPeriod),
-      educationalInstitutionUrn: getEducationalInstitutionUrn(organisations),
-      isMoocCourse: isMoocCourse(customCodeUrns),
-      teachingLanguages: getTeachingLanguages(customCodeUrns),
-    })
+  for (const courseRealisation of inactiveCourseRealisations) {
+    await InactiveCourseRealisation.upsert(getInactiveCourseRealisationPayload(courseRealisation))
   }
+}
+
+const upsertManuallyEnabledCourseRealisation = async (courseRealisation) => {
+  await InactiveCourseRealisation.upsert({
+    ...getInactiveCourseRealisationPayload(courseRealisation),
+    manuallyEnabled: true,
+  })
 }
 
 const deleteInactiveCourseRealisations = async (courseRealisations) => {
@@ -151,4 +160,5 @@ module.exports = {
   createCourseRealisations,
   createInactiveCourseRealisations,
   deleteInactiveCourseRealisations,
+  upsertManuallyEnabledCourseRealisation,
 }

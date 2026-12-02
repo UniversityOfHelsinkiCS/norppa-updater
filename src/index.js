@@ -9,6 +9,8 @@ const {
 } = require('./updater/updateStudentFeedbackTargets')
 const {
   deleteCancelledCourses,
+  addManuallyEnabledCourse,
+  ManualCourseError,
 } = require('./updater/updateCoursesAndTeacherFeedbackTargets')
 const { start: startEnrolmentsCron } = require('./util/updateEnrolmentsCron')
 const logger = require('./util/logger')
@@ -37,6 +39,31 @@ app.post('/enrolments/:id', async (req, res) => {
   const ok = await updateEnrolmentsOfCourse(id)
 
   return res.status(ok ? 201 : 500).end()
+})
+
+/**
+ * Adds a single course realisation whose realisation type the updater doesn't handle otherwise (e.g. an exam)
+ * and creates feedback targets for it.
+ */
+app.post('/courses/:id', async (req, res) => {
+  const { id } = req.params
+
+  let feedbackTargetId
+  try {
+    feedbackTargetId = await addManuallyEnabledCourse(id)
+  } catch (error) {
+    if (error instanceof ManualCourseError) {
+      return res.status(error.status).send({ message: error.message })
+    }
+    logger.error(`[UPDATER] Failed to add course realisation ${id}: ${error.message}`)
+    Sentry.captureException(error)
+    return res.status(500).send({ message: `Failed to add course realisation ${id}` })
+  }
+
+  // Returns 0 also when the course has no enrolments yet. They are synced by the nightly updater.
+  const enrolmentsUpdated = Boolean(await updateEnrolmentsOfCourse(id))
+
+  return res.status(201).send({ feedbackTargetId, enrolmentsUpdated })
 })
 
 app.delete('/courses/:id', async (req, res) => {
